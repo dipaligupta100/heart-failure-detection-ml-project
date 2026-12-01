@@ -1,28 +1,42 @@
-from dotenv import load_dotenv
-
-load_dotenv()
-
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import os
-import random
-import smtplib
-from email.mime.text import MIMEText
+from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import joblib
-import numpy as np
 from supabase import Client, create_client
 from werkzeug.security import check_password_hash, generate_password_hash
 
+load_dotenv()
+
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type", "Authorization"], methods=["GET", "POST", "OPTIONS"])
+
+# Universal CORS setup so Vercel frontend never gets blocked
+CORS(
+    app,
+    resources={r"/*": {"origins": "*"}},
+    allow_headers=["Content-Type", "Authorization"],
+    methods=["GET", "POST", "OPTIONS"],
+)
+
 
 @app.after_request
 def add_cors_headers(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-    return response
+  response.headers["Access-Control-Allow-Origin"] = "*"
+  response.headers["Access-Control-Allow-Headers"] = (
+      "Content-Type, Authorization"
+  )
+  response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+  return response
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(e):
+  response = jsonify({"error": str(e)})
+  response.status_code = 500
+  response.headers["Access-Control-Allow-Origin"] = "*"
+  return response
+
 
 # 1. Load 10,000-record trained model & scaler
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -30,35 +44,14 @@ model = joblib.load(os.path.join(BASE_DIR, "logistic_model.pkl"))
 scaler = joblib.load(os.path.join(BASE_DIR, "scaler.pkl"))
 
 # 2. Supabase Connection
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://gcorhtozwijjfxjtuoxp.supabase.co")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY","YOUR_SUPABASE_SERVICE_ROLE_KEY")
+SUPABASE_URL = os.environ.get(
+    "SUPABASE_URL", "https://gcorhtozwijjfxjtuoxp.supabase.co"
+)
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "YOUR_SUPABASE_SERVICE_ROLE_KEY")
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# 3. Gmail SMTP Config (Use 16-digit Google App Password)
-SMTP_EMAIL = os.environ.get("SMTP_EMAIL", "your_email@gmail.com")
-SMTP_APP_PASSWORD = os.environ.get(
-    "SMTP_APP_PASSWORD", "your_16_digit_app_password"
-)
-
-# Temporary in-memory OTP store: { email: {otp, expires_at, full_name, password_hash} }
+# Temporary in-memory store for pending registrations: { email: {full_name, password_hash} }
 pending_otps = {}
-
-
-def send_otp_email(to_email: str, otp: str):
-  subject = "CardioCare | Your Email Verification OTP"
-  body = (
-      "Hello,\n\nYour 6-digit OTP for CardioCare registration is:"
-      f" {otp}\n\nThis OTP is valid for 5 minutes.\n\nRegards,\nCardioCare"
-      " Team"
-  )
-  msg = MIMEText(body)
-  msg["Subject"] = subject
-  msg["From"] = SMTP_EMAIL
-  msg["To"] = to_email
-
-  with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-    server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
-    server.sendmail(SMTP_EMAIL, to_email, msg.as_string())
 
 
 @app.route("/", methods=["GET"])
@@ -68,7 +61,7 @@ def home():
   )
 
 
-# STEP A: Send OTP during Sign Up
+# STEP A: Send OTP via Supabase Auth (HTTPS - bypasses Render SMTP block)
 @app.route("/send-otp", methods=["POST"])
 def send_otp():
   try:
@@ -90,22 +83,20 @@ def send_otp():
           409,
       )
 
-    otp = str(random.randint(100000, 999999))
     pending_otps[email] = {
-        "otp": otp,
-        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=5),
         "full_name": full_name,
         "password_hash": generate_password_hash(password),
     }
 
-    send_otp_email(email, otp)
+    # Sends 6-digit OTP email via Supabase Auth over HTTPS
+    supabase.auth.sign_in_with_otp({"email": email})
     return jsonify({"message": f"OTP sent to {email}"}), 200
 
   except Exception as e:
     return jsonify({"error": f"Failed to send OTP: {str(e)}"}), 500
 
 
-# STEP B: Verify OTP & Save User in Supabase
+# STEP B: Verify Supabase OTP & Save User in Supabase `users` table
 @app.route("/verify-otp", methods=["POST"])
 def verify_otp():
   try:
@@ -120,12 +111,8 @@ def verify_otp():
           400,
       )
 
-    if datetime.now(timezone.utc) > record["expires_at"]:
-      del pending_otps[email]
-      return jsonify({"error": "OTP expired. Please request a new OTP."}), 400
-
-    if record["otp"] != user_otp:
-      return jsonify({"error": "Invalid OTP. Please check and try again."}), 400
+    # Verify 6-digit OTP with Supabase Auth
+    supabase.auth.verify_otp({"email": email, "token": user_otp, "type": "email"})
 
     now_iso = datetime.now(timezone.utc).isoformat()
     insert_res = (
@@ -156,7 +143,7 @@ def verify_otp():
     )
 
   except Exception as e:
-    return jsonify({"error": str(e)}), 500
+    return jsonify({"error": f"OTP verification failed: {str(e)}"}), 400
 
 
 # STEP C: Login & Track Login Count in Supabase
@@ -252,12 +239,7 @@ def predict():
 
   except Exception as e:
     return jsonify({"error": str(e)}), 400
-@app.errorhandler(Exception)
-def handle_unexpected_error(e):
-    response = jsonify({"error": str(e)})
-    response.status_code = 500
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    return response
+
 
 if __name__ == "__main__":
   app.run(debug=True)
