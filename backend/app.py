@@ -252,7 +252,12 @@ def predict():
 
   except Exception as e:
     return jsonify({"error": str(e)}), 400
-
+@app.errorhandler(Exception)
+def handle_unexpected_error(e):
+    response = jsonify({"error": str(e)})
+    response.status_code = 500
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    return response
 
 if __name__ == "__main__":
   app.run(debug=True)
