@@ -1,6 +1,10 @@
-jupyter
-pandas
+flask
+flask-cors
+joblib
 numpy
-matplotlib
-seaborn
+pandas
 scikit-learn
+gunicorn
+werkzeug
+supabase
+python-dotenv
