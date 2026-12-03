@@ -1,9 +1,11 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
+import random
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 import joblib
+import requests
 from supabase import Client, create_client
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -11,7 +13,7 @@ load_dotenv()
 
 app = Flask(__name__)
 
-# Universal CORS setup so Vercel frontend never gets blocked
+# Universal CORS setup
 CORS(
     app,
     resources={r"/*": {"origins": "*"}},
@@ -50,18 +52,53 @@ SUPABASE_URL = os.environ.get(
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "YOUR_SUPABASE_SERVICE_ROLE_KEY")
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-# Temporary in-memory store for pending registrations: { email: {full_name, password_hash} }
+# 3. Brevo HTTPS Email API Config
+BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "dipalig1080@gmail.com")
+
+# Temporary in-memory OTP store: { email: {otp, expires_at, full_name, password_hash} }
 pending_otps = {}
+
+
+def send_otp_via_brevo(to_email: str, full_name: str, otp: str):
+  if not BREVO_API_KEY:
+    raise ValueError("BREVO_API_KEY is not configured on Render.")
+
+  url = "https://api.brevo.com/v3/smtp/email"
+  headers = {
+      "accept": "application/json",
+      "api-key": BREVO_API_KEY,
+      "content-type": "application/json",
+  }
+  payload = {
+      "sender": {"name": "CardioCare", "email": SENDER_EMAIL},
+      "to": [{"email": to_email, "name": full_name}],
+      "subject": "CardioCare | Your 6-Digit Verification OTP",
+      "htmlContent": f"""
+            <div style="font-family: Arial, sans-serif; padding: 20px; color: #1f2937;">
+                <h2 style="color: #0f766e;">CardioCare Email Verification</h2>
+                <p>Hello <strong>{full_name}</strong>,</p>
+                <p>Your 6-digit OTP to complete your registration is:</p>
+                <div style="font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #0f766e; padding: 12px 0;">
+                    {otp}
+                </div>
+                <p style="font-size: 13px; color: #6b7280;">This code is valid for 5 minutes.</p>
+            </div>
+        """,
+  }
+  resp = requests.post(url, json=payload, headers=headers, timeout=15)
+  if resp.status_code not in (200, 201, 202):
+    raise RuntimeError(f"Email API error ({resp.status_code}): {resp.text}")
 
 
 @app.route("/", methods=["GET"])
 def home():
   return jsonify(
-      {"status": "CardioCare API Running (10,000 Records Model + Supabase OTP)"}
+      {"status": "CardioCare API Running (10,000 Records Model + Brevo OTP)"}
   )
 
 
-# STEP A: Send OTP via Supabase Auth (HTTPS - bypasses Render SMTP block)
+# STEP A: Send 6-Digit OTP during Sign Up
 @app.route("/send-otp", methods=["POST"])
 def send_otp():
   try:
@@ -73,7 +110,6 @@ def send_otp():
     if not full_name or not email or not password:
       return jsonify({"error": "All fields are required."}), 400
 
-    # Check if email already registered in Supabase
     existing = (
         supabase.table("users").select("id").eq("email", email).execute()
     )
@@ -83,20 +119,22 @@ def send_otp():
           409,
       )
 
+    otp = str(random.randint(100000, 999999))
     pending_otps[email] = {
+        "otp": otp,
+        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=5),
         "full_name": full_name,
         "password_hash": generate_password_hash(password),
     }
 
-    # Sends 6-digit OTP email via Supabase Auth over HTTPS
-    supabase.auth.sign_in_with_otp({"email": email})
-    return jsonify({"message": f"OTP sent to {email}"}), 200
+    send_otp_via_brevo(email, full_name, otp)
+    return jsonify({"message": f"6-digit OTP sent to {email}"}), 200
 
   except Exception as e:
     return jsonify({"error": f"Failed to send OTP: {str(e)}"}), 500
 
 
-# STEP B: Verify Supabase OTP & Save User in Supabase `users` table
+# STEP B: Verify 6-Digit OTP & Save User in Supabase
 @app.route("/verify-otp", methods=["POST"])
 def verify_otp():
   try:
@@ -111,8 +149,12 @@ def verify_otp():
           400,
       )
 
-    # Verify 6-digit OTP with Supabase Auth
-    supabase.auth.verify_otp({"email": email, "token": user_otp, "type": "email"})
+    if datetime.now(timezone.utc) > record["expires_at"]:
+      del pending_otps[email]
+      return jsonify({"error": "OTP expired. Please request a new OTP."}), 400
+
+    if record["otp"] != user_otp:
+      return jsonify({"error": "Invalid OTP. Please check and try again."}), 400
 
     now_iso = datetime.now(timezone.utc).isoformat()
     insert_res = (
@@ -143,7 +185,7 @@ def verify_otp():
     )
 
   except Exception as e:
-    return jsonify({"error": f"OTP verification failed: {str(e)}"}), 400
+    return jsonify({"error": str(e)}), 500
 
 
 # STEP C: Login & Track Login Count in Supabase
