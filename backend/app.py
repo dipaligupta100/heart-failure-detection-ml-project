@@ -54,7 +54,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 # 3. Brevo HTTPS Email API Config
 BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")
-SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "dipalig1080@gmail.com")
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "dg087835@gmail.com")
 
 # Temporary in-memory OTP store: { email: {otp, expires_at, full_name, password_hash} }
 pending_otps = {}
